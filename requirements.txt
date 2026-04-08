@@ -1,0 +1,18 @@
+ultralytics>=8.0.0
+torchvision>=0.15.0
+opencv-python>=4.8.0
+numpy>=1.24.0
+pyyaml>=6.0
+scipy>=1.10.0
+flask>=3.0.0
+imageio-ffmpeg>=0.5.1
+# tensorrt          # 可选：生成 .engine；需与 CUDA/驱动匹配（见 tools/export_tensorrt.py）
+# stabilo          # 可选: pip install stabilo (视频稳像引擎)
+# config/default_config.yaml — 新增参数
+# crosswalk_obb:
+#  canny_low: 50
+#  canny_high: 150
+#  hough_threshold: 60
+#  roi_padding: 5
+#  min_lines: 3
+# 通过调整 hough_threshold 和 min_lines 可以控制 OBB 精细化的敏感度——阈值越低，越容易检出条纹方向生成旋转框；min_lines 越大则需要更明确的条纹才会旋转，否则退回水平框。

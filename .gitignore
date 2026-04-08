@@ -1,0 +1,62 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+*.egg
+
+# Virtual environments
+venv/
+env/
+.venv/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Model weights
+*.pt
+*.pth
+*.weights
+*.onnx
+*.engine
+*.trt
+
+# Datasets & training data
+data/
+obb_dataset/
+obb_dataset*/
+train_data_v5_format*/
+weiting/
+val/
+
+# Training outputs
+runs/
+drone_output/
+uploads/
+.video_cache/
+wandb/
+mlruns/
+
+# Test media
+test/
+*.mp4
+*.avi
+*.mov
+
+# Geo / large data files
+files/
+geodata/
+
+# Legacy / misc
+*.cfg
+coco.names
+Crosswalks.csv
+
+# OS
+Thumbs.db
+.DS_Store

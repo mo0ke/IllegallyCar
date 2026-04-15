@@ -31,6 +31,19 @@ log = logging.getLogger(__name__)
 MAX_VIOLATION_TIMELINE = 20
 JPEG_QUALITY = 82
 
+_TRACK_METHODS = frozenset({"iou", "yolov8_tracking"})
+
+
+def _apply_track_method_override(cfg: dict, track_method: Optional[str]) -> None:
+    """Web 启动推理时覆盖 tracking.method（不写回 yaml）。"""
+    if not track_method:
+        return
+    m = str(track_method).lower().strip()
+    if m not in _TRACK_METHODS:
+        log.warning("忽略无效 track_method: %s", track_method)
+        return
+    cfg.setdefault("tracking", {})["method"] = m
+
 
 def _coerce_source(source: Any) -> SourceType:
     if isinstance(source, int):
@@ -104,7 +117,12 @@ class InferenceManager:
         with self._stats_lock:
             self._stats.update(kwargs)
 
-    def start(self, source: Any, output_dir: Optional[Union[str, Path]] = None) -> tuple[bool, str]:
+    def start(
+        self,
+        source: Any,
+        output_dir: Optional[Union[str, Path]] = None,
+        track_method: Optional[str] = None,
+    ) -> tuple[bool, str]:
         if self.is_running:
             return False, "已有推理任务在运行，请先停止"
 
@@ -118,8 +136,11 @@ class InferenceManager:
 
         self._stop.clear()
         self.configure()
+        # 每次新任务重建管线，确保读取最新 default_config.yaml（含 tracking.method）
+        self._pipeline = None
 
         cfg = copy.deepcopy(self._cfg)
+        _apply_track_method_override(cfg, track_method)
         cfg.setdefault("visualization", {})["save_video"] = False
         cfg.setdefault("output", {})["save_stabilized_video"] = False
         self._cfg = cfg
@@ -191,7 +212,7 @@ class InferenceManager:
 
         vis_cfg = self._cfg.get("visualization", {})
         out_cfg = self._cfg.get("output", {})
-        stab_enabled = self._cfg.get("stabilization", {}).get("enabled", True)
+        stab_enabled = self._cfg.get("stabilization", {}).get("enabled", False)
 
         result_writer = DroneParkingPipeline._make_writer(
             output_dir, "result_web", w, h, fps, vis_cfg,
@@ -225,7 +246,7 @@ class InferenceManager:
                 t0 = time.time()
                 frame_time = t0
 
-                vehicles_raw = pipe.vehicle_detector.detect(frame, pipe._v_cls)
+                vehicles_raw = pipe.infer_vehicles(frame)
                 dynamic_mask = pipe.preprocessor.generate_dynamic_mask(
                     frame, vehicles_raw,
                 )
@@ -264,11 +285,14 @@ class InferenceManager:
                     )
                     crosswalks = pipe._postprocess_crosswalks(stabilized, crosswalks)
 
+                alt_cfg = self._cfg.get('tracking', {}).get('adaptive_threshold', {})
+                altitude = alt_cfg.get('altitude')
                 tracks = pipe.tracker.update(
                     vehicles, crosswalks, frame_time,
                     homography=H if stab_enabled else None,
                     frame_shape=frame.shape,
                     frame=stabilized,
+                    altitude=altitude,
                     fps=fps,
                     dynamic_mask=dyn_for_track,
                 )

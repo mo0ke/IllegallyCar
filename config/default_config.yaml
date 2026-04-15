@@ -34,7 +34,7 @@ detection:
   iou_threshold: 0.45
   device: "0"                    # 0 / 1 / cpu
   half: true                     # GPU FP16（PyTorch）
-  use_obb: false                 # 是否使用OBB定向边界框（斑马线权重为 OBB 时仍走 obb 解析）
+  use_obb: true                 # 是否使用OBB定向边界框（斑马线权重为 OBB 时仍走 obb 解析）
   vehicle_classes:
     - car
   crosswalk_classes:
@@ -49,7 +49,7 @@ crosswalk_verification:
     enabled: true
     # 画面归一化后中心 y；无人机俯视时路面多在下半幅，可收紧上限以抑制屋顶误检（按场景调）
     min_center_y_ratio: 0.0
-    max_center_y_ratio: 1.0
+    max_center_y_ratio: 0.8
     min_bbox_area_ratio: 0.0
     max_bbox_area_ratio: 0.45
   classifier:
@@ -62,7 +62,7 @@ crosswalk_verification:
     apply_to_classes:
       - crosswalk
     positive_class_index: 1     # ImageFolder 字母序 negative=0, positive=1
-    require_classifier: false   # true 时必须配置 model_path，否则不输出任何斑马线
+    require_classifier: true   # true 时必须配置 model_path，否则不输出任何斑马线
   temporal:
     enabled: true
     confirm_frames: 6
@@ -71,7 +71,20 @@ crosswalk_verification:
     reset_hits_on_miss: true    # 未连续匹配则清空计数，抑制闪烁误检
 
 tracking:
-  max_age: 30
+  # 车辆 ID 关联：
+  # iou=原始 IOU 关联 + 原始运动判定链；
+  # yolov8_tracking=YOLO+tracker 关联 + 当前简化运动判定链。
+  method: yolov8_tracking
+  yolov8_tracking:
+    tracker: bytetrack.yaml       # Ultralytics tracker 配置文件
+    motion_variant: B             # A=窗口位移双阈值；B=A+车群中位位移补偿（当前默认）
+    window_frames: 8              # 位移窗口长度（帧）- 折中减小延迟与闪烁
+    min_track_age: 6              # 轨迹不足该帧数一律按 STOPPED
+    start_px: 11.0                # STOPPED->MOVING 阈值（像素）
+    stop_px: 6.0                  # MOVING->STOPPED 阈值（像素，建议 < start_px）
+    b_median_margin_px: 2.0       # B版：相对中位位移额外门槛
+    b_min_tracks_for_median: 4    # B版：至少N条活动轨迹才启用中位补偿
+  max_age: 12                     # 轨迹丢失容忍帧数：折中减少拖尾并抑制闪烁
   iou_threshold: 0.3
   trajectory_max_length: 90
 
@@ -80,14 +93,15 @@ tracking:
   window_short: 3                  # 短窗口（帧）- 捕捉快速启停
   window_medium: 10                # 中窗口（帧）- 主判定窗口
   window_long: 30                  # 长窗口（帧）- 持续运动确认
-  multiscale_vote_min: 2           # 至少N个尺度超阈值才判运动(最多3)；3易与相机同向运动冲突→假静止
-  moving_threshold_scale: 1.15     # 相对自适应阈值再乘此系数
-  min_displacement_px: 10.0         # 中窗口内总位移低于此(px)一律不判运动(滤抖动)；中位数判据可覆盖
+  # 投票数：2=易判运动(利缓慢跟车)；3=更严(利路边防抖)。路边抖+慢车并存时保持 2，靠状态机与阈值平衡
+  multiscale_vote_min: 2
+  moving_threshold_scale: 1.08     # 略降：缓慢跟车时残差更易过线（原 1.15 易整体偏「停」）
+  min_displacement_px: 7.5          # 中窗口位移低于此则 raw 判停；过大则缓慢跟车永停，过小则路边易抖→可配 7~10
 
   # 帧内相对位移：与全局仿射残差 r≈0 但车在走时，用「相对车队中位数」补判运动
   enable_median_relative_motion: true
-  median_surplus_px: 10.0          # abs_med > frame_median + 此值 → 判运动
-  median_surplus_ratio: 0.3       # (abs_med/bbox_height) > median + 此值 → 归一化后补判运动
+  median_surplus_px: 8.0           # 略降：跟车略快于邻车时更易触发补判（原 10 偏严）
+  median_surplus_ratio: 0.25       # 略降：归一化补判略敏感，利低速
   min_vehicles_for_median: 3       # 至少N辆车有中窗口位移才启用中位数
 
   # --- RANSAC 背景运动估计 ---
@@ -108,25 +122,29 @@ tracking:
   relative_tolerance: 12.0
   abs_tolerance: 20.0
 
-  # --- 状态机 ---
-  sm_moving_confirm: 3             # 从STOPPED→MOVING需要连续N帧判定运动
-  sm_stopped_confirm: 5            # 从MOVING→STOPPED需要连续N帧判定静止
+  # --- 状态机（抑制「路边停满却 MOVING/STOPPED 乱跳」）---
+  # STOPPED→MOVING：多帧再确认，压过单帧噪声/检测抖动
+  # MOVING→STOPPED：略大，避免缓慢跟车时偶发 raw 静止一帧就打成 STOPPED
+  sm_moving_confirm: 6
+  sm_stopped_confirm: 8
 
-  # --- 自适应阈值 ---
+  # --- 自适应阈值（缓解「缓慢跟车总 STOPPED」）---
+  # target_speed_ms 过高时像素门槛整体偏大，低速车残差常过不去 → 宜 0.8~1.3 按场景试
   adaptive_threshold:
     camera_fov: 84.0               # 相机水平视场角(度)
     image_width: 1920
     image_height: 1080
     fps: 30.0
-    altitude: 50.0                 # 初始无人机高度(米)
-    target_speed_ms: 1.8           # 越大→像素阈值越高→越难判为运动(减误判)
-    min_threshold: 5.0             # 各尺度阈值下限(px)，略提可减少噪声判运动
+    altitude: 50.0                 # 初始无人机高度(米)；与真实飞行高度差大会导致阈值整体偏移
+    target_speed_ms: 1.0           # 原 1.8 偏「只有较快才算动」，缓行跟车宜降到 ~1.0
+    min_threshold: 4.0             # 下限略降，低速位移更易达阈值（仍受 max 夹持）
     max_threshold: 50.0            # 阈值上限(px)
 
 # 违停判定（仅对「静止」车辆累计斑马线停留；行驶中过线不计入 min_stay_time）
 violation:
-  min_stay_time: 5.0             # 斑马线上最小停留时间(秒)，仅静止时累计
-  relative_movement_threshold: 20 # 相对位移阈值(像素)
+  min_stay_time: 3.0             # 斑马线上最小停留时间(秒)，仅静止时累计
+  # RANSAC 残差 |rel_displacement| 须 ≤ 此值才允许触发违停；抑制「状态已停但像素抖动大」误报。≤0 关闭该条件
+  relative_movement_threshold: 20
 
 # 模块4：地理配准与轨迹输出
 georeferencing:
@@ -139,6 +157,8 @@ georeferencing:
 visualization:
   show_trajectories: true
   direction_colors: true         # 按行驶方向着色轨迹
+  show_lost_tracks: true          # true 时配合 max_lost_display_frames 做“短时保留”
+  max_lost_display_frames: 2      # 丢检<=2帧仍显示，超过即隐藏（中和闪烁与拖尾）
   show_stay_duration: true
   smooth_window: 3               # 移动平均平滑窗口 (1=不平滑, 3~5效果好)
   spline_steps: 6                # Catmull-Rom 每段插值点数 (越大越平滑)

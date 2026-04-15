@@ -39,6 +39,14 @@ from modules.crosswalk_verification import (
 )
 
 
+def _safe_cv2_destroy_all_windows() -> None:
+    """headless OpenCV（无 highgui）上 destroyAllWindows 会抛错，需吞掉。"""
+    try:
+        cv2.destroyAllWindows()
+    except cv2.error:
+        pass
+
+
 # ============================================================
 # 日志
 # ============================================================
@@ -157,6 +165,17 @@ class DroneParkingPipeline:
 
         self.log.info("所有组件初始化完成")
 
+    def infer_vehicles(self, frame):
+        """按 tracking.method 选择：iou / yolov8_tracking。"""
+        trk = self.cfg.get('tracking', {})
+        method = str(trk.get('method', 'iou')).lower()
+        return self.vehicle_detector.infer_vehicles(
+            frame,
+            self._v_cls,
+            method=method,
+            yolov8_tracking_tracker=trk.get('yolov8_tracking', {}).get('tracker', 'bytetrack.yaml'),
+        )
+
     def reset_crosswalk_session(self) -> None:
         if self.crosswalk_temporal is not None:
             self.crosswalk_temporal.reset()
@@ -184,7 +203,7 @@ class DroneParkingPipeline:
 
         vis_cfg = self.cfg.get('visualization', {})
         out_cfg = self.cfg.get('output', {})
-        stab_enabled = self.cfg.get('stabilization', {}).get('enabled', True)
+        stab_enabled = self.cfg.get('stabilization', {}).get('enabled', False)
 
         # 输出视频
         result_writer = self._make_writer(
@@ -204,6 +223,7 @@ class DroneParkingPipeline:
         t_start = time.time()
         ref_set = False
         violation_records = []
+        gui_preview = True
 
         try:
             while True:
@@ -216,7 +236,7 @@ class DroneParkingPipeline:
                 frame_time = t0
 
                 # ---- Module 1: 预处理 ----
-                vehicles_raw = self.vehicle_detector.detect(frame, self._v_cls)
+                vehicles_raw = self.infer_vehicles(frame)
                 dynamic_mask = self.preprocessor.generate_dynamic_mask(
                     frame, vehicles_raw,
                 )
@@ -258,11 +278,14 @@ class DroneParkingPipeline:
                     crosswalks = self._postprocess_crosswalks(stabilized, crosswalks)
 
                 # ---- Module 3: 追踪 + 违停 ----
+                alt_cfg = self.cfg.get('tracking', {}).get('adaptive_threshold', {})
+                altitude = alt_cfg.get('altitude')
                 tracks = self.tracker.update(
                     vehicles, crosswalks, frame_time,
                     homography=H if stab_enabled else None,
                     frame_shape=frame.shape,
                     frame=stabilized,
+                    altitude=altitude,
                     fps=fps,
                     dynamic_mask=dyn_for_track,
                 )
@@ -306,7 +329,17 @@ class DroneParkingPipeline:
                 if result_writer:
                     result_writer.write(vis_frame)
 
-                cv2.imshow('Drone Parking Detection', vis_frame)
+                key = 0
+                if gui_preview:
+                    try:
+                        cv2.imshow('Drone Parking Detection', vis_frame)
+                        key = cv2.waitKey(1) & 0xFF
+                    except cv2.error:
+                        gui_preview = False
+                        self.log.warning(
+                            'OpenCV 无图形界面支持（常见于 opencv-python-headless），'
+                            '已关闭实时预览；处理与写视频仍继续。',
+                        )
 
                 frame_count += 1
 
@@ -322,12 +355,14 @@ class DroneParkingPipeline:
                         f"Violations: {self.violation_det.stats['total_violations']}"
                     )
 
-                key = cv2.waitKey(1) & 0xFF
                 if key == ord('q'):
                     break
-                elif key == ord(' '):
+                elif key == ord(' ') and gui_preview:
                     self.log.info("已暂停，按任意键继续")
-                    cv2.waitKey(0)
+                    try:
+                        cv2.waitKey(0)
+                    except cv2.error:
+                        pass
                 elif key == ord('s'):
                     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
                     spath = os.path.join(output_dir, f"screenshot_{ts}.jpg")
@@ -344,7 +379,7 @@ class DroneParkingPipeline:
                 result_writer.release()
             if stab_writer:
                 stab_writer.release()
-            cv2.destroyAllWindows()
+            _safe_cv2_destroy_all_windows()
 
         # ---- Module 4: 导出 ----
         self._export(output_dir, fps, violation_records)
@@ -437,6 +472,11 @@ def main():
                         help='禁用视频稳像')
     parser.add_argument('--batch', action='store_true',
                         help='批处理模式 (--video 指定目录)')
+    parser.add_argument(
+        '--track-method', type=str, default=None,
+        choices=('iou', 'yolov8_tracking'),
+        help='车辆关联：iou(默认) | yolov8_tracking',
+    )
     args = parser.parse_args()
 
     # 加载 / 合并配置
@@ -452,6 +492,8 @@ def main():
         cfg.setdefault('detection', {})['device'] = args.device
     if args.no_stabilize:
         cfg.setdefault('stabilization', {})['enabled'] = False
+    if args.track_method:
+        cfg.setdefault('tracking', {})['method'] = args.track_method
 
     log = setup_logging(args.output)
     log.info("无人机视频斑马线违停检测系统启动")

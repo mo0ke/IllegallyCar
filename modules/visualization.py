@@ -127,6 +127,9 @@ class TrajectoryVisualizer:
     def __init__(self, config: dict):
         self.use_direction_colors = config.get('direction_colors', True)
         self.show_duration = config.get('show_stay_duration', True)
+        # 中和策略：允许短时丢检继续显示，超过阈值再隐藏，兼顾闪烁与拖尾
+        self.show_lost_tracks = config.get('show_lost_tracks', True)
+        self.max_lost_display_frames = int(config.get('max_lost_display_frames', 2))
         self._smooth_window = config.get('smooth_window', 3)
         self._spline_steps = config.get('spline_steps', 6)
         self._ft = deque(maxlen=30)
@@ -148,22 +151,40 @@ class TrajectoryVisualizer:
     def _draw_crosswalks(img, crosswalks):
         for cw in crosswalks:
             x1, y1, x2, y2 = cw['bbox']
+            obb_pts = cw.get('obb_points')
             ov = img.copy()
-            cv2.rectangle(ov, (x1, y1), (x2, y2), _COLORS['crosswalk'], -1)
-            cv2.addWeighted(ov, 0.15, img, 0.85, 0, img)
-            cv2.rectangle(img, (x1, y1), (x2, y2), _COLORS['crosswalk'], 2)
-            for y in range(y1, y2, 20):
-                cv2.rectangle(img, (x1, y), (x2, min(y + 10, y2)),
-                              _COLORS['crosswalk'], -1)
+
+            # OBB 检测优先按旋转四边形绘制，避免被水平 bbox 拉歪。
+            if obb_pts and len(obb_pts) >= 4:
+                pts = np.array(obb_pts, dtype=np.int32).reshape(-1, 1, 2)
+                cv2.fillPoly(ov, [pts], _COLORS['crosswalk'])
+                cv2.addWeighted(ov, 0.15, img, 0.85, 0, img)
+                cv2.polylines(img, [pts], True, _COLORS['crosswalk'], 2)
+                label_x = int(np.min(pts[:, 0, 0]))
+                label_y = int(np.min(pts[:, 0, 1])) - 5
+            else:
+                cv2.rectangle(ov, (x1, y1), (x2, y2), _COLORS['crosswalk'], -1)
+                cv2.addWeighted(ov, 0.15, img, 0.85, 0, img)
+                cv2.rectangle(img, (x1, y1), (x2, y2), _COLORS['crosswalk'], 2)
+                for y in range(y1, y2, 20):
+                    cv2.rectangle(img, (x1, y), (x2, min(y + 10, y2)),
+                                  _COLORS['crosswalk'], -1)
+                label_x, label_y = x1, y1 - 5
+
             name = cw.get('class_name', 'crosswalk')
             cv2.putText(img, f"{name} {cw.get('confidence',0):.2f}",
-                        (x1, y1 - 5), _FONT, 0.4, _COLORS['text'], 1)
+                        (label_x, label_y), _FONT, 0.4, _COLORS['text'], 1)
 
     # ---- 车辆 + 轨迹 ----
     def _draw_vehicles(self, img, tracks, violations):
         vio_ids = {v['track_id'] for v in violations}
 
         for tid, t in tracks.items():
+            lost = int(t.get('lost_frames', 0))
+            if (not self.show_lost_tracks) and lost > 0:
+                continue
+            if self.show_lost_tracks and lost > self.max_lost_display_frames:
+                continue
             x1, y1, x2, y2 = t['bbox']
             in_cw = t.get('in_crosswalk', False)
             stay = t.get('stay_duration', 0)

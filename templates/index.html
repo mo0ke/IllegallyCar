@@ -303,18 +303,56 @@ footer {
 /* ── Live monitoring ─────────────────────────────────── */
 .live-grid {
   display: grid;
-  grid-template-columns: 280px 1fr 260px;
-  gap: 1.25rem;
+  grid-template-columns: 320px minmax(640px, 1fr) 280px;
+  gap: 1rem;
   align-items: start;
 }
+.live-toolbar {
+  display: flex;
+  gap: 0.6rem;
+  margin-bottom: 0.9rem;
+}
+.live-toolbar .btn-live {
+  padding: 8px 12px;
+  font-size: 0.8rem;
+}
+.live-toolbar .btn-live.active {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: rgba(59,130,246,0.12);
+}
+.live-grid.controls-collapsed {
+  grid-template-columns: minmax(640px, 1fr) 280px;
+}
+.live-grid.stats-collapsed {
+  grid-template-columns: 320px minmax(640px, 1fr);
+}
+.live-grid.controls-collapsed.stats-collapsed {
+  grid-template-columns: minmax(820px, 1fr);
+}
+.live-grid.controls-collapsed .live-panel { display: none; }
+.live-grid.stats-collapsed .live-stats-panel { display: none; }
 @media (max-width: 1100px) {
   .live-grid { grid-template-columns: 1fr; }
+  .live-grid.controls-collapsed,
+  .live-grid.stats-collapsed,
+  .live-grid.controls-collapsed.stats-collapsed { grid-template-columns: 1fr; }
+  .live-grid.controls-collapsed .live-panel,
+  .live-grid.stats-collapsed .live-stats-panel { display: block; }
+  .live-toolbar { display: none; }
 }
 .live-panel, .live-stats-panel {
   background: var(--bg-card);
   border: 1px solid var(--border);
   border-radius: var(--radius);
   padding: 1.25rem;
+  box-shadow: 0 6px 20px rgba(0,0,0,0.25);
+}
+@media (min-width: 1101px) {
+  .live-panel, .live-stats-panel {
+    position: sticky;
+    top: 80px;
+  }
 }
 .live-panel h4, .live-stats-panel h4 {
   font-size: 0.8rem;
@@ -323,14 +361,27 @@ footer {
   letter-spacing: 0.5px;
   margin-bottom: 0.75rem;
 }
+.live-card {
+  background: rgba(15, 23, 42, 0.6);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0.8rem;
+  margin-bottom: 0.85rem;
+}
+.live-card:last-of-type { margin-bottom: 1rem; }
+.live-card-head {
+  font-size: 0.76rem;
+  color: var(--text-secondary);
+  margin-bottom: 0.6rem;
+}
 .drop-zone {
   border: 2px dashed var(--border);
   border-radius: var(--radius);
-  padding: 1.25rem;
+  padding: 1rem;
   text-align: center;
   color: var(--text-secondary);
   font-size: 0.875rem;
-  margin-bottom: 1rem;
+  margin-bottom: 0.75rem;
   cursor: pointer;
   transition: border-color 0.2s, background 0.2s;
 }
@@ -377,6 +428,8 @@ footer {
   transition: opacity 0.2s;
 }
 .btn-live:disabled { opacity: 0.45; cursor: not-allowed; }
+.btn-live.block { width: 100%; }
+.btn-live.mb { margin-bottom: 0.75rem; }
 .btn-live.primary {
   background: var(--accent);
   color: #fff;
@@ -397,7 +450,7 @@ footer {
   border-radius: var(--radius);
   border: 1px solid var(--border);
   aspect-ratio: 16/9;
-  min-height: 280px;
+  min-height: 380px;
   overflow: hidden;
 }
 .live-view-placeholder {
@@ -433,7 +486,7 @@ footer {
 .live-stat-row {
   display: flex;
   justify-content: space-between;
-  padding: 8px 0;
+  padding: 10px 0;
   border-bottom: 1px solid var(--border);
   font-size: 0.875rem;
 }
@@ -587,32 +640,55 @@ footer {
     <div class="section-title">实时监测</div>
     <div class="section-subtitle">上传视频或连接 RTSP / 本地摄像头，在线推理并实时预览画面与统计</div>
 
-    <div class="live-grid">
-      <div class="live-panel">
-        <h4>视频源</h4>
-        <div class="drop-zone" id="drop-zone">
-          <input type="file" id="file-input" accept="video/mp4,video/*,.avi,.mov">
-          拖拽视频到此处或点击选择<br>
-          <span style="font-size:0.75rem;opacity:0.7">支持 MP4 / AVI / MOV</span>
+    <div class="live-toolbar">
+      <button type="button" class="btn-live secondary active" id="btn-toggle-controls">收起左侧控制</button>
+      <button type="button" class="btn-live secondary active" id="btn-toggle-stats">收起右侧统计</button>
+    </div>
+
+    <div class="live-grid" id="live-grid">
+      <div class="live-panel" id="live-control-panel">
+        <h4>控制台</h4>
+
+        <div class="live-card">
+          <div class="live-card-head">上传视频</div>
+          <div class="drop-zone" id="drop-zone">
+            <input type="file" id="file-input" accept="video/mp4,video/*,.avi,.mov">
+            拖拽视频到此处或点击选择<br>
+            <span style="font-size:0.75rem;opacity:0.7">支持 MP4 / AVI / MOV</span>
+          </div>
+          <div id="upload-name" style="font-size:0.8rem;color:var(--text-muted);margin-bottom:0.75rem;"></div>
+          <button type="button" class="btn-live primary block mb" id="btn-start-upload" disabled>开始推理（上传文件）</button>
         </div>
-        <div id="upload-name" style="font-size:0.8rem;color:var(--text-muted);margin-bottom:0.75rem;"></div>
-        <button type="button" class="btn-live primary" style="width:100%;margin-bottom:1rem;" id="btn-start-upload" disabled>开始推理（上传文件）</button>
 
-        <h4>网络流</h4>
-        <input type="text" class="live-input" id="rtsp-url" placeholder="rtsp://... 或 http(s)://...">
-        <button type="button" class="btn-live secondary" style="width:100%;margin-bottom:1rem;" id="btn-start-rtsp">连接并开始</button>
-
-        <h4>摄像头</h4>
-        <div class="live-row">
-          <select id="camera-index">
-            <option value="0">设备 0</option>
-            <option value="1">设备 1</option>
-            <option value="2">设备 2</option>
-          </select>
+        <div class="live-card">
+          <div class="live-card-head">网络流</div>
+          <input type="text" class="live-input" id="rtsp-url" placeholder="rtsp://... 或 http(s)://...">
+          <button type="button" class="btn-live secondary block mb" id="btn-start-rtsp">连接并开始</button>
         </div>
-        <button type="button" class="btn-live secondary" style="width:100%;margin-bottom:1rem;" id="btn-start-cam">开始摄像头</button>
 
-        <button type="button" class="btn-live danger" style="width:100%;" id="btn-stop-live">停止</button>
+        <div class="live-card">
+          <div class="live-card-head">摄像头</div>
+          <div class="live-row">
+            <select id="camera-index">
+              <option value="0">设备 0</option>
+              <option value="1">设备 1</option>
+              <option value="2">设备 2</option>
+            </select>
+          </div>
+          <button type="button" class="btn-live secondary block mb" id="btn-start-cam">开始摄像头</button>
+        </div>
+
+        <div class="live-card">
+          <div class="live-card-head">车辆跟踪</div>
+          <p style="font-size:0.75rem;color:var(--text-muted);margin-bottom:0.5rem;">与 default_config.yaml 中 tracking.method 一致；仅影响本次推理</p>
+          <div class="live-row">
+            <select id="track-method" title="车辆 ID 关联方式">
+              <option value="iou">IOU 匹配（原方案）</option>
+              <option value="yolov8_tracking">xjl-le/yolov8_tracking（当前方案）</option>
+            </select>
+          </div>
+          <button type="button" class="btn-live danger block" id="btn-stop-live">停止</button>
+        </div>
 
         <div id="live-progress-wrap" hidden>
           <progress id="live-progress" value="0" max="100"></progress>
@@ -625,7 +701,7 @@ footer {
         <img id="live-mjpeg" alt="实时画面" style="display:none;width:100%;height:100%;object-fit:contain;">
       </div>
 
-      <div class="live-stats-panel">
+      <div class="live-stats-panel" id="live-stats-panel">
         <h4>实时统计</h4>
         <div class="live-stat-row"><span>帧</span><span class="val" id="live-stat-frame">0</span></div>
         <div class="live-stat-row"><span>总帧</span><span class="val" id="live-stat-total">—</span></div>
@@ -1032,6 +1108,9 @@ async function loadGallery() {
 // ── Config ────────────────────────────────────────────
 async function loadConfig() {
   const text = await fetch('/api/config').then(r => r.text());
+  const tm = text.match(/^\s*method:\s*(iou|yolov8_tracking)\s*$/m);
+  const sel = document.getElementById('track-method');
+  if (tm && sel) sel.value = tm[1];
   const highlighted = text
     .split('\n')
     .map(line => {
@@ -1126,10 +1205,11 @@ function escHtml(s) {
   }
 
   async function startInference(source) {
+    const tm = document.getElementById('track-method').value;
     const r = await fetch('/api/start', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ source: source }),
+      body: JSON.stringify({ source: source, track_method: tm }),
     });
     const j = await r.json();
     if (!j.ok) { alert(j.message || j.error || '启动失败'); return; }
@@ -1164,6 +1244,24 @@ function escHtml(s) {
     document.getElementById('live-status').textContent = '已停止';
     document.getElementById('live-progress-wrap').hidden = true;
   };
+
+  const liveGrid = document.getElementById('live-grid');
+  const btnToggleControls = document.getElementById('btn-toggle-controls');
+  const btnToggleStats = document.getElementById('btn-toggle-stats');
+  if (liveGrid && btnToggleControls && btnToggleStats) {
+    btnToggleControls.onclick = function () {
+      liveGrid.classList.toggle('controls-collapsed');
+      const collapsed = liveGrid.classList.contains('controls-collapsed');
+      btnToggleControls.textContent = collapsed ? '展开左侧控制' : '收起左侧控制';
+      btnToggleControls.classList.toggle('active', !collapsed);
+    };
+    btnToggleStats.onclick = function () {
+      liveGrid.classList.toggle('stats-collapsed');
+      const collapsed = liveGrid.classList.contains('stats-collapsed');
+      btnToggleStats.textContent = collapsed ? '展开右侧统计' : '收起右侧统计';
+      btnToggleStats.classList.toggle('active', !collapsed);
+    };
+  }
 })();
 
 // ── Init ──────────────────────────────────────────────

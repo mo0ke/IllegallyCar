@@ -6,6 +6,7 @@
 - 违停判定：相对位移 + 斑马线停留时间
 """
 
+import hashlib
 import math
 from typing import Optional
 
@@ -80,15 +81,35 @@ class YOLODetector:
         )
         return self._parse(results, filter_classes)
 
-    def track(self, frame, filter_classes=None, persist=True):
-        """使用 ultralytics 内置 ByteTrack 追踪"""
+    def track(self, frame, filter_classes=None, persist=True,
+              tracker='bytetrack.yaml'):
+        """使用 ultralytics 内置多目标跟踪（默认 ByteTrack）"""
         results = self.model.track(
             frame, conf=self.conf, iou=self.iou,
             device=self.device, verbose=False,
-            persist=persist, tracker="bytetrack.yaml",
+            persist=persist, tracker=tracker,
             half=self.half,
         )
         return self._parse_tracked(results, filter_classes)
+
+    def infer_vehicles(
+        self,
+        frame,
+        filter_classes=None,
+        method='iou',
+        yolov8_tracking_tracker='bytetrack.yaml',
+    ):
+        """车辆检测/关联：iou / yolov8_tracking。"""
+        m = (method or 'iou').lower()
+        if m == 'iou':
+            return self.detect(frame, filter_classes)
+        if m == 'yolov8_tracking':
+            trk_yaml = yolov8_tracking_tracker or 'bytetrack.yaml'
+            return self.track(
+                frame, filter_classes, persist=True,
+                tracker=trk_yaml,
+            )
+        raise ValueError(f"不支持的 tracking.method: {method}")
 
     # ---- 内部解析 ----
     @staticmethod
@@ -140,11 +161,46 @@ class YOLODetector:
             })
         return dets
 
+    _track_id_fallback_logged = False
+
     @staticmethod
-    def _parse_tracked(results, filter_classes):
+    def _synthetic_track_id_from_box(box) -> int:
+        """ByteTrack 偶发无 id 时，用量化框生成弱稳定正整数 id（避免整帧丢检）。"""
+        xy = box.xyxy[0].detach().cpu().numpy().ravel()
+        q = tuple(int(round(float(x) / 12.0)) for x in xy[:4])
+        h = int(hashlib.md5(repr(q).encode('utf-8')).hexdigest()[:12], 16)
+        return (h % 900_000_000) + 1
+
+    @classmethod
+    def _parse_tracked(cls, results, filter_classes):
         tracked = []
         for r in results:
-            if r.boxes.id is None:
+            if r.boxes is None or len(r.boxes) == 0:
+                continue
+            ids = r.boxes.id
+            if ids is None:
+                if not cls._track_id_fallback_logged:
+                    logger.warning(
+                        'ByteTrack 未返回 track id，本帧按框位置生成弱稳定 id；'
+                        '若频繁出现请检查 persist=True 与 ultralytics 版本',
+                    )
+                    cls._track_id_fallback_logged = True
+                for box in r.boxes:
+                    x1, y1, x2, y2 = box.xyxy[0].cpu().numpy().astype(int)
+                    cls_id = int(box.cls[0])
+                    conf = float(box.conf[0])
+                    name = r.names[cls_id]
+                    if filter_classes and name not in filter_classes:
+                        continue
+                    tid = cls._synthetic_track_id_from_box(box)
+                    tracked.append({
+                        'bbox': [int(x1), int(y1), int(x2), int(y2)],
+                        'confidence': conf,
+                        'class_id': cls_id,
+                        'class_name': name,
+                        'center': ((int(x1) + int(x2)) // 2, (int(y1) + int(y2)) // 2),
+                        'track_id': tid,
+                    })
                 continue
             for box, tid in zip(r.boxes, r.boxes.id):
                 x1, y1, x2, y2 = box.xyxy[0].cpu().numpy().astype(int)
@@ -180,6 +236,7 @@ class VehicleTracker:
             OpticalFlowTracker, RANSACBackgroundEstimator,
             AdaptiveThreshold,
         )
+        self._cfg_ref = config or {}
 
         self.max_age = config.get('max_age', 30)
         self.iou_thresh = config.get('iou_threshold', 0.3)
@@ -232,6 +289,16 @@ class VehicleTracker:
         self._fallback_rel_tol = config.get('relative_tolerance', 12.0)
         self._fallback_abs_tol = config.get('abs_tolerance', 8.0)
 
+        # 关联方式：iou=项目内 IOU；yolov8_tracking=使用检测器给出的 track_id
+        self._association_mode = (config.get('method') or 'iou').lower()
+        if self._association_mode not in ('iou', 'yolov8_tracking'):
+            logger.warning(
+                "未知 tracking.method=%s，回退为 iou",
+                self._association_mode,
+            )
+            self._association_mode = 'iou'
+        logger.info("VehicleTracker 关联方式: %s", self._association_mode)
+
     # ---- 坐标系重置 ----
     def flush_trajectories(self):
         """坐标系跳变时调用：保留 track 身份但清空历史轨迹。"""
@@ -262,25 +329,30 @@ class VehicleTracker:
                 frame, dynamic_mask,
             )
 
-        # IOU 匹配
-        matched, unmatched_dets, unmatched_trks = self._iou_match(detections)
+        if self._association_mode == 'yolov8_tracking':
+            self._update_by_external_track_ids(detections, crosswalks, frame_time)
+        else:
+            matched, unmatched_dets, unmatched_trks = self._iou_match(detections)
 
-        for tid, det in matched:
-            self._update_track(tid, det, crosswalks, frame_time)
-        for det in unmatched_dets:
-            self._create_track(det, crosswalks, frame_time)
+            for tid, det in matched:
+                self._update_track(tid, det, crosswalks, frame_time)
+            for det in unmatched_dets:
+                self._create_track(det, crosswalks, frame_time)
 
-        to_del = []
-        for tid in unmatched_trks:
-            self.tracks[tid]['lost_frames'] += 1
-            if self.tracks[tid]['lost_frames'] > self.max_age:
-                to_del.append(tid)
-        for tid in to_del:
-            del self.tracks[tid]
-            self._state_machines.pop(tid, None)
+            to_del = []
+            for tid in unmatched_trks:
+                self.tracks[tid]['lost_frames'] += 1
+                if self.tracks[tid]['lost_frames'] > self.max_age:
+                    to_del.append(tid)
+            for tid in to_del:
+                del self.tracks[tid]
+                self._state_machines.pop(tid, None)
 
-        # 运动判定
-        self._compute_ransac_motion()
+        # 运动判定：yolov8_tracking 模式下按“有轨迹=移动”规则，其余保持原链路
+        if self._association_mode == 'yolov8_tracking':
+            self._compute_presence_motion()
+        else:
+            self._compute_ransac_motion()
 
         self._prev_crosswalk_centers = [
             ((cw['bbox'][0] + cw['bbox'][2]) / 2,
@@ -289,6 +361,82 @@ class VehicleTracker:
         ]
 
         return self.tracks
+
+    def _compute_presence_motion(self):
+        """yolov8_tracking 运动判定：
+        A版=窗口位移+双阈值滞回；B版=A + 车群中位位移补偿。
+        """
+        y8 = self._cfg_ref.get("yolov8_tracking", {}) if isinstance(self._cfg_ref, dict) else {}
+        variant = str(y8.get("motion_variant", "A")).upper()
+        window = max(2, int(y8.get("window_frames", 10)))
+        min_age = max(2, int(y8.get("min_track_age", 6)))
+        start_px = float(y8.get("start_px", 10.0))
+        stop_px = float(y8.get("stop_px", 5.0))
+        b_margin = float(y8.get("b_median_margin_px", 2.0))
+        b_min_tracks = max(1, int(y8.get("b_min_tracks_for_median", 4)))
+
+        active = {}
+        abs_disp_map = {}
+        for tid, t in self.tracks.items():
+            if t.get("lost_frames", 0) > 0:
+                continue
+            traj = t.get("trajectory_data", [])
+            if len(traj) < 2:
+                continue
+            lb = min(window, len(traj))
+            p0 = traj[-lb]["abs_center"]
+            p1 = traj[-1]["abs_center"]
+            disp = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+            active[tid] = t
+            abs_disp_map[tid] = float(disp)
+
+        frame_median = 0.0
+        if variant == "B" and len(abs_disp_map) >= b_min_tracks:
+            frame_median = float(np.median(list(abs_disp_map.values())))
+
+        for tid, t in self.tracks.items():
+            if t.get("lost_frames", 0) > 0:
+                t["is_moving"] = False
+                t["is_moving_raw"] = False
+                t["rel_displacement"] = 0.0
+                t["abs_displacement"] = 0.0
+                t["state"] = "STOPPED"
+                t["state_confidence"] = 1.0
+                t["moving_start_time"] = None
+                continue
+
+            traj = t.get("trajectory_data", [])
+            prev_is_moving = bool(t.get("is_moving", False))
+            abs_disp = abs_disp_map.get(tid, 0.0)
+            track_age = len(traj)
+            if track_age < min_age:
+                is_moving = False
+                rel_disp = 0.0
+            else:
+                if variant == "B":
+                    rel_disp = max(0.0, abs_disp - frame_median)
+                    enter_th = start_px + b_margin
+                    stay_th = stop_px + b_margin * 0.5
+                    th = stay_th if prev_is_moving else enter_th
+                    is_moving = rel_disp >= th
+                else:
+                    rel_disp = abs_disp
+                    th = stop_px if prev_is_moving else start_px
+                    is_moving = rel_disp >= th
+
+            t["is_moving"] = is_moving
+            t["is_moving_raw"] = is_moving
+            t["rel_displacement"] = round(rel_disp, 2)
+            t["abs_displacement"] = round(abs_disp, 2)
+            t["state"] = "MOVING" if is_moving else "STOPPED"
+            t["state_confidence"] = min(1.0, rel_disp / max(start_px, 1.0)) if is_moving else 1.0
+            t["neighbor_count"] = len(active)
+            t["frame_rotation_deg"] = 0.0
+            now_ts = traj[-1].get("timestamp", None) if traj else None
+            if is_moving and not prev_is_moving:
+                t["moving_start_time"] = now_ts
+            elif (not is_moving) and prev_is_moving:
+                t["moving_start_time"] = None
 
     # ---- RANSAC 运动判定 ----
     def _compute_ransac_motion(self):
@@ -580,12 +728,61 @@ class VehicleTracker:
         a2 = (b2[2] - b2[0]) * (b2[3] - b2[1])
         return inter / (a1 + a2 - inter + 1e-6)
 
+    def _update_by_external_track_ids(self, detections, crosswalks, frame_time):
+        """ByteTrack / DeepSORT 已给出 track_id，只做轨迹维护与丢失计数。"""
+        seen = set()
+        for det in detections:
+            tid = det.get('track_id')
+            if tid is None:
+                logger.warning("外部跟踪模式下列缺少 track_id，已跳过该框")
+                continue
+            tid = int(tid)
+            seen.add(tid)
+            if tid in self.tracks:
+                self._update_track(tid, det, crosswalks, frame_time)
+            else:
+                self._create_track_with_id(tid, det, crosswalks, frame_time)
+
+        to_del = []
+        for tid in self.tracks:
+            if tid not in seen:
+                self.tracks[tid]['lost_frames'] += 1
+                if self.tracks[tid]['lost_frames'] > self.max_age:
+                    to_del.append(tid)
+        for tid in to_del:
+            del self.tracks[tid]
+            self._state_machines.pop(tid, None)
+
+    def _create_track_with_id(self, tid, det, crosswalks, ts):
+        center = det['center']
+        pt, in_cw, info = self._make_traj_point(center, det['bbox'], crosswalks, ts)
+        self.tracks[tid] = {
+            'bbox': det['bbox'],
+            'confidence': det['confidence'],
+            'class_name': det['class_name'],
+            'trajectory_data': [pt],
+            'last_update': ts,
+            'lost_frames': 0,
+            'creation_time': ts,
+            'in_crosswalk': in_cw,
+            'current_crosswalk': info.get('crosswalk'),
+            'crosswalk_enter_time': ts if in_cw else None,
+            'violation_reported': False,
+            'is_moving': False,
+            'moving_start_time': None,
+            'rel_displacement': 0.0,
+        }
+
     # ---- 斑马线检查 ----
     @staticmethod
-    def _check_crosswalk(center, crosswalks):
+    def _check_crosswalk(center, bbox, crosswalks):
+        bx1, by1, bx2, by2 = bbox
         for cw in crosswalks:
             x1, y1, x2, y2 = cw['bbox']
-            if x1 <= center[0] <= x2 and y1 <= center[1] <= y2:
+            # 车辆框与斑马线框有交集即判定“在斑马线区域”
+            ix1, iy1 = max(bx1, x1), max(by1, y1)
+            ix2, iy2 = min(bx2, x2), min(by2, y2)
+            if ix2 > ix1 and iy2 > iy1:
                 cw_cx = (x1 + x2) // 2
                 cw_cy = (y1 + y2) // 2
                 return True, {
@@ -596,8 +793,8 @@ class VehicleTracker:
         return False, {}
 
     # ---- 内部 ----
-    def _make_traj_point(self, center, crosswalks, ts):
-        in_cw, info = self._check_crosswalk(center, crosswalks)
+    def _make_traj_point(self, center, bbox, crosswalks, ts):
+        in_cw, info = self._check_crosswalk(center, bbox, crosswalks)
         return {
             'abs_center': center,
             'rel_offset': info.get('rel_offset'),
@@ -614,7 +811,7 @@ class VehicleTracker:
         t['last_update'] = ts
         t['lost_frames'] = 0
 
-        pt, in_cw, info = self._make_traj_point(center, crosswalks, ts)
+        pt, in_cw, info = self._make_traj_point(center, det['bbox'], crosswalks, ts)
         t['trajectory_data'].append(pt)
         t['in_crosswalk'] = in_cw
         t['current_crosswalk'] = info.get('crosswalk')
@@ -630,7 +827,7 @@ class VehicleTracker:
 
     def _create_track(self, det, crosswalks, ts):
         center = det['center']
-        pt, in_cw, info = self._make_traj_point(center, crosswalks, ts)
+        pt, in_cw, info = self._make_traj_point(center, det['bbox'], crosswalks, ts)
 
         tid = self.next_id
         self.next_id += 1
@@ -664,11 +861,14 @@ class ViolationDetector:
 
     行驶中（is_moving）驶过斑马线：不按「在斑马线停留满 min_stay_time」
     来计时或判违停；仅当车辆静止停在斑马线上时，才累计停留时间并判定。
+
+    relative_movement_threshold（像素）: 对 RANSAC 残差 rel_displacement 的上限；
+    静止状态下若残差仍大于该值，视为相对背景仍有明显抖动，不触发违停（≤0 表示关闭此条件）。
     """
 
     def __init__(self, config: dict):
         self.min_stay = config.get('min_stay_time', 5.0)
-        self.rel_thresh = config.get('relative_movement_threshold', 20)
+        self.rel_thresh = float(config.get('relative_movement_threshold', 20))
         self.violations: list = []
         self.stats = {'total_violations': 0, 'current_violations': 0}
 
@@ -696,11 +896,16 @@ class ViolationDetector:
             t['stay_duration'] = stay
 
             is_stopped = not t.get('is_moving', True)
-            rel_disp = t.get('rel_displacement', 0.0)
+            rel_disp = float(t.get('rel_displacement', 0.0))
             t['rel_movement'] = rel_disp
+
+            rel_ok = True
+            if self.rel_thresh > 0:
+                rel_ok = abs(rel_disp) <= self.rel_thresh
 
             if (stay >= self.min_stay
                     and is_stopped
+                    and rel_ok
                     and not t.get('violation_reported', False)):
                 t['violation_reported'] = True
 

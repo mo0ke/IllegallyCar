@@ -153,6 +153,9 @@ def api_start_inference():
     data = request.get_json() or {}
     source = data.get("source")
     out = data.get("output_dir")
+    track_method = data.get("track_method")
+    if track_method == "":
+        track_method = None
     out_path = None
     if out:
         p = Path(out)
@@ -162,8 +165,14 @@ def api_start_inference():
     if err:
         return jsonify({"ok": False, "error": err}), 400
 
+    if track_method is not None:
+        tm = str(track_method).lower().strip()
+        if tm not in ("iou", "yolov8_tracking"):
+            return jsonify({"ok": False, "error": "track_method 须为 iou / yolov8_tracking"}), 400
+        track_method = tm
+
     mgr = get_inference_manager()
-    ok, msg = mgr.start(src, out_path)
+    ok, msg = mgr.start(src, out_path, track_method=track_method)
     code = 200 if ok else 409
     return jsonify({"ok": ok, "message": msg}), code
 
